@@ -102,7 +102,7 @@ async function closedDays(year, month) {
   const closed = new Set((sp || []).filter(s => s.is_closed).map(s => s.day));
   const openThu = new Set((th || []).filter(t => t.is_open).map(t => t.day));
   for (let d = 1; d <= daysIn(year, month); d++) {
-    if (new Date(year, month - 1, d).getDay() === 4 && !openThu.has(d)) closed.add(d);
+    if (new Date(year, month - 1, d).getDay() === 4 && !jpHolidays(year, month).has(d) && !openThu.has(d)) closed.add(d); // 祝日の木曜は診療
   }
   return closed;
 }
@@ -114,12 +114,55 @@ function lockedSet(state) {
 
 
 // ===== 集計・設定ヘルパー（管理画面 admin.js の計算と一致させる） =====
-// 日本の祝日（admin.js の getJapaneseHolidays と同じ。2026年のみ定義済み）
-const JP_HOLIDAYS = {
-  '2026-1': [1], '2026-2': [11, 23], '2026-3': [20], '2026-4': [29], '2026-5': [3, 4, 5, 6],
-  '2026-7': [20], '2026-8': [11], '2026-9': [21, 22], '2026-10': [12], '2026-11': [3, 23], '2026-12': [],
+// 日本の祝日（admin.js の getJapaneseHolidays と同一ロジック。2027年以降は自動計算）
+// 日本の祝日（2027年以降は法律の規則から自動計算。2026年以前は運用済みの表をそのまま使う）
+const JP_HOLIDAYS_LEGACY = {
+  '2026-1':[1],'2026-2':[11,23],'2026-3':[20],'2026-4':[29],
+  '2026-5':[3,4,5,6],'2026-7':[20],'2026-8':[11],'2026-9':[21,22],
+  '2026-10':[12],'2026-11':[3,23],'2026-12':[]
 };
-const jpHolidays = (y, m) => new Set(JP_HOLIDAYS[`${y}-${m}`] || []);
+const _jpHolidayYearCache = {};
+function _jpHolidayYear(year) {
+  if (_jpHolidayYearCache[year]) return _jpHolidayYearCache[year];
+  const set = new Set(); // 'M-D'
+  const add = (m, d) => set.add(`${m}-${d}`);
+  const nthMonday = (m, n) => { const first = new Date(year, m - 1, 1).getDay(); return 1 + ((8 - first) % 7) + (n - 1) * 7; };
+  const y = year - 1980;
+  const spring = Math.floor(20.8431 + 0.242194 * y - Math.floor(y / 4));
+  const autumn = Math.floor(23.2488 + 0.242194 * y - Math.floor(y / 4));
+  [[1,1],[2,11],[2,23],[4,29],[5,3],[5,4],[5,5],[8,11],[11,3],[11,23]].forEach(([m, d]) => add(m, d));
+  add(1, nthMonday(1, 2)); add(7, nthMonday(7, 3)); add(9, nthMonday(9, 3)); add(10, nthMonday(10, 2));
+  add(3, spring); add(9, autumn);
+  const base = new Set(set);
+  const has = (dt) => base.has(`${dt.getMonth() + 1}-${dt.getDate()}`) || set.has(`${dt.getMonth() + 1}-${dt.getDate()}`);
+  // 国民の休日（祝日に挟まれた平日）
+  for (let m = 1; m <= 12; m++) {
+    const dim = new Date(year, m, 0).getDate();
+    for (let d = 1; d <= dim; d++) {
+      const dt = new Date(year, m - 1, d);
+      if (base.has(`${m}-${d}`) || dt.getDay() === 0) continue;
+      const prev = new Date(year, m - 1, d - 1), next = new Date(year, m - 1, d + 1);
+      if (base.has(`${prev.getMonth() + 1}-${prev.getDate()}`) && base.has(`${next.getMonth() + 1}-${next.getDate()}`)) add(m, d);
+    }
+  }
+  // 振替休日（日曜の祝日 → 次の祝日でない日）
+  [...base].forEach(k => {
+    const [m, d] = k.split('-').map(Number);
+    const dt = new Date(year, m - 1, d);
+    if (dt.getDay() !== 0) return;
+    const n = new Date(year, m - 1, d + 1);
+    while (has(n)) n.setDate(n.getDate() + 1);
+    if (n.getFullYear() === year) add(n.getMonth() + 1, n.getDate());
+  });
+  return (_jpHolidayYearCache[year] = set);
+}
+function jpHolidaysFor(year, month) {
+  if (year <= 2026) return new Set(JP_HOLIDAYS_LEGACY[`${year}-${month}`] || []);
+  const set = _jpHolidayYear(year), out = new Set();
+  set.forEach(k => { const [m, d] = k.split('-').map(Number); if (m === month) out.add(d); });
+  return out;
+}
+const jpHolidays = (y, m) => jpHolidaysFor(y, m);
 const PAID_LEAVE_SHIFTS = ['有休', '個夏休'];
 const yukyuHours = (dow, isHoliday) => (dow === 0 || dow === 6 || isHoliday) ? 9 : 8.5;
 
@@ -187,7 +230,6 @@ async function computeTotals(dept, year, month) {
   return {
     dept_name: DEPT_NAMES[dept], year, month, confirmed: st.confirmed,
     base_hours: base, base_source: source,
-    note: JP_HOLIDAYS[`${year}-${month}`] ? undefined : 'この年月の祝日表はアプリ側に定義がないため、有休加算は土日のみで計算しています',
     staff: staff.map(s => {
       let total = 0, days = 0;
       const cells = byStaff[s.id] || {};
