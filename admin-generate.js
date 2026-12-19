@@ -262,8 +262,13 @@ document.getElementById('generateBtn').addEventListener('click', async () => {
       const dayType = getDayType(day);
       // 休診日（休診祝日・休診木曜・任意休診日）は必要人数0
       if (dayType === 'holiday_closed' || dayType === 'thu_closed' || dayType === 'clinic_closed') return 0;
+      // 診療祝日（木曜の祝日を含む）は午前・午後のみ診療＝夜間0人
+      if (dayType === 'holiday_jp' && period === 'evening') return 0;
       return reqCountMap[period]?.[dayType] ?? null;
     }
+
+    // 診療祝日に夜間にかかるシフト（遅番・遅L・リハ遅・夜勤・長日・中抜け等）を置かない
+    const holidayNoEvening = (dt, sh) => dt === 'holiday_jp' && !!SHIFT_COVERS[sh]?.includes('evening');
 
     // 休診日かどうか
     function isClosedDay(d) {
@@ -372,7 +377,7 @@ _logStep('STEP0完了');
     for (let d = 1; d <= daysInMonth; d++) {
       const dow = new Date(genYear, genMonth-1, d).getDay();
       const dt = getDayType(d);
-      if (dow === 4 && !openThursdays.has(d) || (holidays.has(d) && closedHolidays.has(d))) {
+      if (dt === 'thu_closed' || dt === 'holiday_closed') { // 祝日の木曜は診療日（holiday_jp）
         deptStaff.forEach(staff => {
           const key = `${staff.id}|${d}`;
           // ★ lockedCells で判定（旧コードは !lockMap[key] で判定していたが、
@@ -430,6 +435,7 @@ _logStep('STEP2完了');
         const dow = new Date(genYear, genMonth-1, d).getDay();
         const fixedShift = fixedShifts[dow] || fixedShifts[String(dow)];
         if (!fixedShift) continue;
+        if (holidayNoEvening(dt, fixedShift)) continue; // 祝日は夜間なし
         // 土日連勤チェック（休み系は除外）
         if (!OFF_SHIFTS.includes(fixedShift) && wouldCauseWeekendConsecPre(staff.id, d)) continue;
         // CC/CHO日は専用シフトのみ
@@ -484,6 +490,7 @@ _logStep('STEP3完了');
       if (isNoCount(s)) return false;
       const planH = getStaffPlanHours(s);
       if (planH <= 0) return false;
+      if (holidayNoEvening(dt, shift)) return false; // 祝日は夜間なし
       if (s.emp_type === 'short') {
         if (period === 'evening') return false;
         if (period === 'afternoon' && dt !== 'wed_cc' && dt !== 'wed_cho') return false;
@@ -610,6 +617,27 @@ _logStep('STEP3完了');
           }
         }
 
+        // PASS2b: 診療祝日は遅番・長日が使えないため、午後の不足も日勤/日勤+で補う
+        //   （午前/午後シフトの無い看護・リハビリでも午後を充足できるように）
+        if (dt === 'holiday_jp') {
+          for (const sh of morningShifts) {
+            for (let pass = 0; pass < 3; pass++) {
+              const aCov = countCoverage(deptStaff, d, 'afternoon');
+              if (aCov >= aReq) break;
+              const need = aReq - aCov;
+              const cands = getAssignCandidates(deptStaff, d, dt, 'afternoon', sh, pass);
+              let added = 0;
+              for (const s of cands) {
+                if (added >= need) break;
+                result[`${s.id}|${d}`] = sh;
+                staffHours[s.id] = (staffHours[s.id]||0) + (SHIFT_HOURS[sh]||0);
+                added++;
+              }
+              if (added > 0) break;
+            }
+          }
+        }
+
         // PASS3: 長日で不足を補完（長日は3時間帯すべてカバー）
         if (enabledPatterns.includes('長日')) {
           for (let pass = 0; pass < 3; pass++) {
@@ -674,6 +702,8 @@ _logStep('STEP4完了');
           if (dt === 'wed_cc' && !['CC','CCのみ','休み','有休','半有休','個夏休','希望休'].includes(req)) continue;
           // CHO日はCHO以外の勤務不可
           if (dt === 'wed_cho' && !['CHO','休み','有休','半有休','個夏休','希望休'].includes(req)) continue;
+          // 祝日は夜間診療なし
+          if (holidayNoEvening(dt, req)) continue;
           const planH = getStaffPlanHours(staff);
           if (optRespectHours && planH > 0 && (staffHours[staff.id]||0) + (SHIFT_HOURS[req]||0) > planH + 2) continue;
           // 土日連勤チェック
@@ -901,6 +931,8 @@ _logStep('STEP7完了');
               if (dt8 === 'wed_cho' && sh !== 'CHO') return false;
               // 通常水曜は午前のみ診療 → 午後をカバーするシフトは不可
               if (dt8 === 'wed_normal' && !['午前','時短'].includes(sh)) return false;
+              // 祝日は夜間診療なし（午前・午後・日勤・日勤+ など）
+              if (holidayNoEvening(dt8, sh)) return false;
               // 時短属性
               if (s.emp_type === 'short' && !['時短','CC','CCのみ','CHO'].includes(sh)) return false;
               if (s.emp_type !== 'short' && sh === '時短') return false;
@@ -1124,6 +1156,7 @@ _logStep('STEP8完了');
         if (dt === 'wed_cc' && !['CC', 'CCのみ'].includes(sh)) return false;
         if (dt === 'wed_cho' && sh !== 'CHO') return false;
         if (dt === 'wed_normal' && !['午前', '時短'].includes(sh)) return false;
+        if (holidayNoEvening(dt, sh)) return false; // 祝日は夜間なし
         if (dt !== 'wed_cc' && ['CC', 'CCのみ'].includes(sh)) return false;
         if (dt !== 'wed_cho' && sh === 'CHO') return false;
         if (staff.emp_type === 'short' && !['時短', 'CC', 'CCのみ', 'CHO'].includes(sh)) return false;

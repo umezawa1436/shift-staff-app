@@ -917,15 +917,55 @@ async function loadAppSettings() {
   }
 }
 
-// 祝日（admin.js と同一の2026マップ。有給の土日祝判定に使用）
-function getJpHolidaysStaff(year, month) {
-  const map = {
-    '2026-1':[1],'2026-2':[11,23],'2026-3':[20],'2026-4':[29],
-    '2026-5':[3,4,5,6],'2026-7':[20],'2026-8':[11],'2026-9':[21,22],
-    '2026-10':[12],'2026-11':[3,23],'2026-12':[]
-  };
-  return new Set(map[`${year}-${month}`] || []);
+// 祝日（admin.js と同一ロジック。2027年以降は自動計算。有給の土日祝判定・祝日木曜の診療判定に使用）
+// 日本の祝日（2027年以降は法律の規則から自動計算。2026年以前は運用済みの表をそのまま使う）
+const JP_HOLIDAYS_LEGACY = {
+  '2026-1':[1],'2026-2':[11,23],'2026-3':[20],'2026-4':[29],
+  '2026-5':[3,4,5,6],'2026-7':[20],'2026-8':[11],'2026-9':[21,22],
+  '2026-10':[12],'2026-11':[3,23],'2026-12':[]
+};
+const _jpHolidayYearCache = {};
+function _jpHolidayYear(year) {
+  if (_jpHolidayYearCache[year]) return _jpHolidayYearCache[year];
+  const set = new Set(); // 'M-D'
+  const add = (m, d) => set.add(`${m}-${d}`);
+  const nthMonday = (m, n) => { const first = new Date(year, m - 1, 1).getDay(); return 1 + ((8 - first) % 7) + (n - 1) * 7; };
+  const y = year - 1980;
+  const spring = Math.floor(20.8431 + 0.242194 * y - Math.floor(y / 4));
+  const autumn = Math.floor(23.2488 + 0.242194 * y - Math.floor(y / 4));
+  [[1,1],[2,11],[2,23],[4,29],[5,3],[5,4],[5,5],[8,11],[11,3],[11,23]].forEach(([m, d]) => add(m, d));
+  add(1, nthMonday(1, 2)); add(7, nthMonday(7, 3)); add(9, nthMonday(9, 3)); add(10, nthMonday(10, 2));
+  add(3, spring); add(9, autumn);
+  const base = new Set(set);
+  const has = (dt) => base.has(`${dt.getMonth() + 1}-${dt.getDate()}`) || set.has(`${dt.getMonth() + 1}-${dt.getDate()}`);
+  // 国民の休日（祝日に挟まれた平日）
+  for (let m = 1; m <= 12; m++) {
+    const dim = new Date(year, m, 0).getDate();
+    for (let d = 1; d <= dim; d++) {
+      const dt = new Date(year, m - 1, d);
+      if (base.has(`${m}-${d}`) || dt.getDay() === 0) continue;
+      const prev = new Date(year, m - 1, d - 1), next = new Date(year, m - 1, d + 1);
+      if (base.has(`${prev.getMonth() + 1}-${prev.getDate()}`) && base.has(`${next.getMonth() + 1}-${next.getDate()}`)) add(m, d);
+    }
+  }
+  // 振替休日（日曜の祝日 → 次の祝日でない日）
+  [...base].forEach(k => {
+    const [m, d] = k.split('-').map(Number);
+    const dt = new Date(year, m - 1, d);
+    if (dt.getDay() !== 0) return;
+    const n = new Date(year, m - 1, d + 1);
+    while (has(n)) n.setDate(n.getDate() + 1);
+    if (n.getFullYear() === year) add(n.getMonth() + 1, n.getDate());
+  });
+  return (_jpHolidayYearCache[year] = set);
 }
+function jpHolidaysFor(year, month) {
+  if (year <= 2026) return new Set(JP_HOLIDAYS_LEGACY[`${year}-${month}`] || []);
+  const set = _jpHolidayYear(year), out = new Set();
+  set.forEach(k => { const [m, d] = k.split('-').map(Number); if (m === month) out.add(d); });
+  return out;
+}
+function getJpHolidaysStaff(year, month) { return jpHolidaysFor(year, month); }
 // 有給類の加算時間（admin.js と同一ルール：有休/個夏休=土日祝9H・平日8.5H、半有休=5H）
 const PAID_LEAVE_SHIFTS_STAFF = ['有休','個夏休'];
 function getRestShiftHoursStaff(shift, dow, isHoliday) {
@@ -1557,7 +1597,7 @@ function isClinicClosed(day) {
   if (clinicClosedDays[day]) return { closed: true, label: clinicClosedDays[day] };
   // 木曜：診療日として明示的に設定されていない限り休診
   const dow = new Date(currentYear, currentMonth - 1, day).getDay();
-  if (dow === 4 && !thursdayOpenDays.has(day)) return { closed: true, label: '休診' };
+  if (dow === 4 && !getJpHolidaysStaff(currentYear, currentMonth).has(day) && !thursdayOpenDays.has(day)) return { closed: true, label: '休診' }; // 祝日の木曜は診療
   return { closed: false };
 }
 
@@ -2058,8 +2098,42 @@ async function dataApi(body) {
     body: JSON.stringify(body || {}),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `API ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `API ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
+}
+// 読み取り専用の呼び出し用：通信断・コールドスタート・一時的な5xxだけ自動で再試行する
+//   （iOSホーム画面アプリは復帰直後に fetch が "Load failed" になることがある）
+//   4xx（権限・入力不正・セッション切れ）は再試行しても同じなので即座に投げる
+async function dataApiRead(body, retries = 2) {
+  for (let i = 0; ; i++) {
+    try {
+      return await dataApi(body);
+    } catch (e) {
+      const transient = !e.status || e.status >= 500;
+      if (!transient || i >= retries) throw e;
+      await new Promise(r => setTimeout(r, 600 * (i + 1)));
+    }
+  }
+}
+// 読み込みエラーの表示（原因を画面に出す＋再読み込みボタン）
+function renderLoadError(grid, e, retryFnName) {
+  const st = e && e.status;
+  let msg = '読み込みエラーが発生しました';
+  let hint = '通信状態を確認して「再読み込み」を押してください';
+  if (st === 401) { msg = 'ログインの有効期限が切れました'; hint = '一度ログアウトして、ログインし直してください'; }
+  else if (st === 403) { hint = '権限がありません。管理者に連絡してください'; }
+  else if (!st) { hint = '通信できませんでした。電波の良い場所で「再読み込み」を押してください'; }
+  const detail = `${st ? 'HTTP ' + st + ' / ' : ''}${(e && e.message) || e || ''}`;
+  grid.innerHTML = `<div style="text-align:center;padding:20px">
+    <div style="color:var(--danger);font-weight:600">${escapeHtml(msg)}</div>
+    <div style="font-size:12px;color:var(--text-muted);margin-top:6px">${escapeHtml(hint)}</div>
+    <button type="button" onclick="${retryFnName}()" style="margin-top:12px;padding:10px 20px;border-radius:10px;border:1.5px solid var(--border);background:white;font-size:16px;font-weight:600">再読み込み</button>
+    <div style="font-size:10px;color:#94a3b8;margin-top:10px;word-break:break-all">詳細: ${escapeHtml(detail.slice(0, 200))}</div>
+  </div>`;
 }
 
 async function loadSharedWords() {
@@ -2404,7 +2478,7 @@ async function loadCalendarTab() {
   grid.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:20px">読み込み中...</div>';
   try {
     const [shifts, spRows, thuRows, evRes] = await Promise.all([
-      dataApi({ action:'list', table:'shifts', view:'my-month-confirmed', params:{ year: calTabYear, month: calTabMonth } }).then(r => r.rows || []),
+      dataApiRead({ action:'list', table:'shifts', view:'my-month-confirmed', params:{ year: calTabYear, month: calTabMonth } }).then(r => r.rows || []),
       supabaseRequest(`special_days?year=eq.${calTabYear}&month=eq.${calTabMonth}&select=day,is_closed,label`).catch(() => []),
       supabaseRequest(`thursday_types?year=eq.${calTabYear}&month=eq.${calTabMonth}&select=day,is_open`).catch(() => []),
       dataApi({ action:'events-list', year: calTabYear, month: calTabMonth }),
@@ -2424,7 +2498,7 @@ async function loadCalendarTab() {
     const closedInfo = (d) => {
       if (closedDays[d]) return { closed: true, label: closedDays[d] };
       const dow = new Date(calTabYear, calTabMonth - 1, d).getDay();
-      if (dow === 4 && !thuOpen.has(d)) return { closed: true, label: '休診' };
+      if (dow === 4 && !getJpHolidaysStaff(calTabYear, calTabMonth).has(d) && !thuOpen.has(d)) return { closed: true, label: '休診' }; // 祝日の木曜は診療
       return { closed: false };
     };
 
@@ -3264,7 +3338,7 @@ async function loadConfirmedShifts() {
 
   try {
     const [shifts, confSpecialRows, confThuRows] = await Promise.all([
-      dataApi({ action:'list', table:'shifts', view:'my-month-confirmed', params:{ year: confYear, month: confMonth } }).then(r => r.rows || []),
+      dataApiRead({ action:'list', table:'shifts', view:'my-month-confirmed', params:{ year: confYear, month: confMonth } }).then(r => Array.isArray(r.rows) ? r.rows : []),
       // 休診判定：確定タブは独自の月ナビを持つため、自月ぶんの休診設定を取得する
       supabaseRequest(`special_days?year=eq.${confYear}&month=eq.${confMonth}&select=day,is_closed,label`)
         .catch(e => { console.warn('special_days 読み込みスキップ:', e); return []; }),
@@ -3279,13 +3353,13 @@ async function loadConfirmedShifts() {
     const confClosedInfo = (d) => {
       if (confClosedDays[d]) return { closed: true, label: confClosedDays[d] };
       const dow = new Date(confYear, confMonth - 1, d).getDay();
-      if (dow === 4 && !confThuOpen.has(d)) return { closed: true, label: '休診' };
+      if (dow === 4 && !getJpHolidaysStaff(confYear, confMonth).has(d) && !confThuOpen.has(d)) return { closed: true, label: '休診' }; // 祝日の木曜は診療
       return { closed: false };
     };
 
     const daysInMonth = new Date(confYear, confMonth, 0).getDate();
     const shiftMap = {};
-    shifts.forEach(s => { shiftMap[s.day] = s.shift_type_id; });
+    shifts.forEach(s => { if (s && s.day != null) shiftMap[s.day] = s.shift_type_id; });
 
     const SHIFT_COLORS_MAP = {
       '日勤':'#dbeafe','日勤+':'#bfdbfe','午前':'#dcfce7','午後':'#fef9c3',
@@ -3306,7 +3380,9 @@ async function loadConfirmedShifts() {
       // ★ 確定シフトがない場合、未確定なのか「調整中」なのかを判別する
       //   調整中 = 過去に確定されたが、管理者が編集のため一時的に取り消した状態
       //   この時 shifts テーブルには is_confirmed=false のレコードが残っている
-      const unconfirmedExists = (await dataApi({ action:'list', table:'shifts', view:'my-month-has-unconfirmed', params:{ year: confYear, month: confMonth } })).rows || [];
+      // 補助判定：失敗しても画面全体をエラーにせず「確定シフトがまだありません」表示にフォールバック
+      const unconfirmedExists = await dataApiRead({ action:'list', table:'shifts', view:'my-month-has-unconfirmed', params:{ year: confYear, month: confMonth } })
+        .then(r => r.rows || []).catch(e => { console.warn('has-unconfirmed 判定スキップ:', e); return []; });
 
       if (unconfirmedExists.length > 0) {
         // 調整中：管理者が確定を取り消して編集中
@@ -3365,6 +3441,7 @@ async function loadConfirmedShifts() {
     let workCount = 0;
     const confHolidays = getJpHolidaysStaff(confYear, confMonth);
     shifts.forEach(s => {
+      if (!s || s.day == null) return;
       // 休診日（夏休み・木曜など）に残っている確定データは集計に含めない（管理画面の表示と一致させる）
       if (confClosedInfo(s.day).closed) return;
       const st = shiftTypesMap[s.shift_type_id];
@@ -3411,8 +3488,8 @@ async function loadConfirmedShifts() {
     });
 
   } catch(e) {
-    console.error(e);
-    grid.innerHTML = '<div style="text-align:center;color:var(--danger);padding:20px">読み込みエラーが発生しました</div>';
+    console.error('[loadConfirmedShifts]', e);
+    renderLoadError(grid, e, 'loadConfirmedShifts');
   }
 }
 

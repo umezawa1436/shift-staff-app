@@ -87,22 +87,54 @@ const SHIFT_PATTERN_OPTIONS = [
 ];
 
 // --- 日本の祝日（描画・計算・生成すべてで使用） ---
-function getJapaneseHolidays(year, month) {
-  const holidays = {
-    '2026-1': [1],
-    '2026-2': [11,23],
-    '2026-3': [20],
-    '2026-4': [29],
-    '2026-5': [3,4,5,6],
-    '2026-7': [20],
-    '2026-8': [11],
-    '2026-9': [21,22],
-    '2026-10': [12],
-    '2026-11': [3,23],
-    '2026-12': [],
-  };
-  return new Set(holidays[`${year}-${month}`] || []);
+// 日本の祝日（2027年以降は法律の規則から自動計算。2026年以前は運用済みの表をそのまま使う）
+const JP_HOLIDAYS_LEGACY = {
+  '2026-1':[1],'2026-2':[11,23],'2026-3':[20],'2026-4':[29],
+  '2026-5':[3,4,5,6],'2026-7':[20],'2026-8':[11],'2026-9':[21,22],
+  '2026-10':[12],'2026-11':[3,23],'2026-12':[]
+};
+const _jpHolidayYearCache = {};
+function _jpHolidayYear(year) {
+  if (_jpHolidayYearCache[year]) return _jpHolidayYearCache[year];
+  const set = new Set(); // 'M-D'
+  const add = (m, d) => set.add(`${m}-${d}`);
+  const nthMonday = (m, n) => { const first = new Date(year, m - 1, 1).getDay(); return 1 + ((8 - first) % 7) + (n - 1) * 7; };
+  const y = year - 1980;
+  const spring = Math.floor(20.8431 + 0.242194 * y - Math.floor(y / 4));
+  const autumn = Math.floor(23.2488 + 0.242194 * y - Math.floor(y / 4));
+  [[1,1],[2,11],[2,23],[4,29],[5,3],[5,4],[5,5],[8,11],[11,3],[11,23]].forEach(([m, d]) => add(m, d));
+  add(1, nthMonday(1, 2)); add(7, nthMonday(7, 3)); add(9, nthMonday(9, 3)); add(10, nthMonday(10, 2));
+  add(3, spring); add(9, autumn);
+  const base = new Set(set);
+  const has = (dt) => base.has(`${dt.getMonth() + 1}-${dt.getDate()}`) || set.has(`${dt.getMonth() + 1}-${dt.getDate()}`);
+  // 国民の休日（祝日に挟まれた平日）
+  for (let m = 1; m <= 12; m++) {
+    const dim = new Date(year, m, 0).getDate();
+    for (let d = 1; d <= dim; d++) {
+      const dt = new Date(year, m - 1, d);
+      if (base.has(`${m}-${d}`) || dt.getDay() === 0) continue;
+      const prev = new Date(year, m - 1, d - 1), next = new Date(year, m - 1, d + 1);
+      if (base.has(`${prev.getMonth() + 1}-${prev.getDate()}`) && base.has(`${next.getMonth() + 1}-${next.getDate()}`)) add(m, d);
+    }
+  }
+  // 振替休日（日曜の祝日 → 次の祝日でない日）
+  [...base].forEach(k => {
+    const [m, d] = k.split('-').map(Number);
+    const dt = new Date(year, m - 1, d);
+    if (dt.getDay() !== 0) return;
+    const n = new Date(year, m - 1, d + 1);
+    while (has(n)) n.setDate(n.getDate() + 1);
+    if (n.getFullYear() === year) add(n.getMonth() + 1, n.getDate());
+  });
+  return (_jpHolidayYearCache[year] = set);
 }
+function jpHolidaysFor(year, month) {
+  if (year <= 2026) return new Set(JP_HOLIDAYS_LEGACY[`${year}-${month}`] || []);
+  const set = _jpHolidayYear(year), out = new Set();
+  set.forEach(k => { const [m, d] = k.split('-').map(Number); if (m === month) out.add(d); });
+  return out;
+}
+function getJapaneseHolidays(year, month) { return jpHolidaysFor(year, month); }
 
 // 現在の状態をキャッシュに保存（コンテキスト切替前に呼ぶ）
 function saveCurrentShiftStateToCache() {
@@ -1053,6 +1085,8 @@ function renderShiftGrid(gridId, deptStaff, daysInMonth, year, month, shifts, re
     if (shiftGridRequirements[period]?.[dayKey] !== undefined) {
       return shiftGridRequirements[period][dayKey];
     }
+    // 診療祝日は夜間診療なし（木曜の祝日も同じ）
+    if (dt === 'holiday_jp' && period === 'evening') return 0;
     return shiftGridRequirements[period]?.[dt] ?? null;
   }
 
@@ -1086,7 +1120,7 @@ function renderShiftGrid(gridId, deptStaff, daysInMonth, year, month, shifts, re
     if (colLocked) colStyle = 'background:#fef3c7;';
     else if (isClosedColumn) colStyle = 'background:#f3f4f6;';
     const dayType4header = getShiftDayType(d);
-    const thuLabel = dow===4 ? (dayType4header==='thu_open'?'<div style="font-size:8px;color:#1d4ed8">診療</div>':'<div style="font-size:8px;color:#ef4444">休診</div>') : '';
+    const thuLabel = (dow===4 && (dayType4header==='thu_open' || dayType4header==='thu_closed')) ? (dayType4header==='thu_open'?'<div style="font-size:8px;color:#1d4ed8">診療</div>':'<div style="font-size:8px;color:#ef4444">休診</div>') : '';
     const holidayLabel = (holidays.has(d) && dayType4header==='holiday_closed') ? '<div style="font-size:8px;color:#6b7280">休診</div>' : '';
     const customClosedLabelText = (window._shiftCustomClosed || {})[d];
     const clinicClosedLabel = dayType4header === 'clinic_closed' ? `<div style="font-size:8px;color:#6b7280;line-height:1.2;max-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(customClosedLabelText || '休診')}">${escapeHtml(customClosedLabelText || '休診')}</div>` : '';
@@ -2055,7 +2089,7 @@ function bulkFillIsClosedDay(d) {
   const _customC = window._shiftCustomClosed || {};
   if (_customC[d]) return true;                          // 任意休診日
   if (holidays.has(d) && _closedH.has(d)) return true;   // 休診扱いの祝日
-  if (dow === 4 && !_openThu.has(d)) return true;        // 木曜デフォルト休診
+  if (dow === 4 && !holidays.has(d) && !_openThu.has(d)) return true; // 木曜デフォルト休診（祝日の木曜は診療）
   return false;
 }
 
@@ -2243,7 +2277,8 @@ function refreshSummaryRows() {
     for (let d = 1; d <= daysInMonth; d++) {
       const td = cells[d];
       if (!td) continue;
-      const req = shiftGridRequirements[period]?.[getShiftDayType(d)] ?? null;
+      const _dtS = getShiftDayType(d);
+      const req = (_dtS === 'holiday_jp' && period === 'evening') ? 0 : (shiftGridRequirements[period]?.[_dtS] ?? null);
       if (req === null) { td.innerHTML = '<span style="color:#d1d5db;font-size:10px">—</span>'; continue; }
       const covered = deptStaff.filter(s => { if (s.skill_level === 'no_count' || s.no_count === true) return false; const shift = shiftData[`${s.id}|${d}`]; return shift && SHIFT_COVERS[shift]?.includes(period); }).length;
       const ok = covered >= req;
@@ -2976,7 +3011,7 @@ async function renderSpecialDaysGrid() {
     el.innerHTML = '<div style="color:var(--text-muted);font-size:13px;padding:8px">この月に祝日はありません</div>';
   } else {
     el.innerHTML = `
-      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">祝日はデフォルトで診療日扱い（土日と同じ必要人数）。休診に変更できます。</div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">祝日はデフォルトで診療日扱い（木曜の祝日も含む）。診療は午前・午後のみで夜間は0人（遅番・夜勤・長日など夜にかかるシフトは自動生成で入りません）。休診に変更できます。</div>
       ${holidayDays.map(d => {
         const dow = new Date(specialYear, specialMonth-1, d).getDay();
         const status = holidayData[d] || 'open';
@@ -3122,7 +3157,8 @@ function renderThursdayGrid(daysInMonth) {
   const thursDays = [];
   for (let d = 1; d <= daysInMonth; d++) {
     const dow = new Date(specialYear, specialMonth-1, d).getDay();
-    if (dow === 4) thursDays.push(d);
+    // 祝日の木曜は「祝日」セクションで管理（デフォルト診療・午前午後のみ）
+    if (dow === 4 && !getJapaneseHolidays(specialYear, specialMonth).has(d)) thursDays.push(d);
   }
 
   el.innerHTML = `
@@ -6278,7 +6314,9 @@ async function applyFixedShiftsToGrid(staffId, fixedShifts) {
         const fixedShift = fixedShifts[dow];
         if (!fixedShift) continue;
         // 休診日はスキップ
-        if (closedSet.has(d) || (dow === 4 && !thuOpen.has(d))) continue;
+        if (closedSet.has(d) || (dow === 4 && !getJapaneseHolidays(curYear, curMonth).has(d) && !thuOpen.has(d))) continue;
+        // 診療祝日は夜間診療なし → 夜にかかる固定シフトは入れない
+        if (getJapaneseHolidays(curYear, curMonth).has(d) && SHIFT_COVERS[fixedShift]?.includes('evening')) continue;
         // ロック済みはスキップ（上書きしない）
         if (existingMap[d]?.is_locked) continue;
         inserts.push({
